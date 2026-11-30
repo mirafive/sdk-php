@@ -14,6 +14,8 @@ concurrency:
 
 jobs:
   release:
-    uses: mirafive/.github/.github/workflows/php-sdk-release.yml@6ae9b1ce535cc43b442c79de244f74b6ee207455
+    uses: mirafive/.github/.github/workflows/php-sdk-release.yml@28c9d82121b9f6849a044298cc01257df9a4d7cf
+    with:
+      contract: true
     permissions:
       contents: write
