@@ -19,6 +19,8 @@ ingest's rules (CI does it too).
   on the server.
 - The wire format is defined by `@mirafive/protocol` (github.com/mirafive/protocol). The Node SDK
   is the reference for behaviour; `eventIdFor` must match its vectors.
+- The README's "For AI coding assistants" section is written from `AGENT_GUIDE.md` by `composer guide`;
+  edit the guide, then run it.
 - Tests for every change. Comments explain why, briefly. Conventional Commits.
 
 ## Releasing
