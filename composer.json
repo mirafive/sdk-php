@@ -61,6 +61,7 @@
     "analyse": "phpstan analyse --memory-limit=1G",
     "test": "pest",
     "contract": "@php tests/contract/emit.php",
+    "guide": "@php tests/write-guide.php",
     "check": [
       "pint --test",
       "phpstan analyse --memory-limit=1G --no-progress",

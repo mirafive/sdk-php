@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.3.1 — 2026-11-30
+
+### Added
+
+- `AGENT_GUIDE.md`: the setup in order and the rules for AI coding assistants, shipped in the
+  package. The README's section "For AI coding assistants" is the same text, written from the
+  guide by `composer guide`.
+
 ## 2.3.0 (2026-11-30)
 
 ### Added

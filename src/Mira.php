@@ -41,7 +41,7 @@ use Throwable;
  */
 final class Mira
 {
-    public const string VERSION = '2.3.0';
+    public const string VERSION = '2.3.1';
 
     public const string LIBRARY = 'mirafive/sdk-php';
 
