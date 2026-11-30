@@ -1,5 +1,42 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Order details on `revenue()`: `tax`, `shipping`, `discount` and `items` (product, variant,
+  quantity, price), checked exactly as the ingest checks them. A broken detail is reported and the
+  order details are dropped; the money is still sent. `tax` is no longer deprecated: it is the tax
+  included in `amount`, which stays what the customer paid. `fee` stays deprecated.
+- Custom external ids on `identify()`: `custom:` and a lowercase slug (`custom:hubspot`), at most
+  10 per event.
+- `ScriptTag::render()` takes `integrity` for a pinned release (with `crossorigin`), `consent:
+  'shopify'`, and `onError`.
+- `context.app.namespace`.
+
+### Changed
+
+- `ScriptTag` loads the web SDK's current major, `/sdk/v2/mira.js`, instead of the unversioned
+  `/sdk/mira.js`.
+- `ScriptTag::render()` never throws: a secret key, an unknown option or a bad host prints nothing
+  and reports a `MiraError` with the reason `config` to `onError`, else `error_log()`.
+- A host that is not an origin no longer throws `InvalidArgumentException` from the constructor:
+  it is reported like a missing key, nothing is sent, and `checkConnection()`, `deliverPrepared()`
+  and `deletePerson()` throw it as a `MiraError`.
+
+### Fixed
+
+- With a public key (`mira_pk_…`) and a `handOff`, batches are no longer handed to the queue,
+  where no worker could send them.
+- `touchpoint()` keeps its own fields within the 64 properties: your properties make room for
+  them, so the ingest never rejects the event for too many properties. Its fields are trimmed and
+  cut to the ingest's limits.
+- Event names over 120 characters or with control characters, ids over 200 characters (`userId`,
+  `anonymousId`, `groupId`, `entryId`, `refundOf`, `product`, `subscription.id`) and amounts over
+  10^15 are reported instead of being sent and rejected. Context strings are cut to the ingest's
+  limits, and an IP address over 45 characters is dropped.
+- Dropped external ids are reported.
+
 ## 2.2.1 — 2026-11-10
 
 ### Fixed

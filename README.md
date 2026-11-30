@@ -83,8 +83,10 @@ In a long-running process (a worker, a daemon), call `$mira->flush()` after each
 | `MIRAFIVE_PUBLIC_KEY` | (none)                       | The public key, `mira_pk_…`, for the browser script tag (`ScriptTag`) |
 
 Constructor arguments win over the environment. A public key (`mira_pk_…`) in place of the secret
-key is refused like a missing one: the client reports it once and sends nothing, as every MIRA FIVE
-server SDK does. Public keys belong in browsers.
+key is refused like a missing one: the client reports it once and sends nothing, and hands nothing
+to a queue either, as every MIRA FIVE server SDK does. Public keys belong in browsers. A host that is
+not an origin (`https://events.mirafive.io/v1`) is reported the same way; the constructor never
+throws, and `checkConnection()`, `deliverPrepared()` and `deletePerson()` throw that `MiraError`.
 
 ## API reference
 
@@ -105,7 +107,7 @@ common arguments:
 | Argument           | Default                         | Meaning                                                                                             |
 | ------------------ | ------------------------------- | --------------------------------------------------------------------------------------------------- |
 | `secretKey`        | `MIRAFIVE_SECRET_KEY`           | The project's secret key                                                                            |
-| `host`             | `MIRAFIVE_HOST`, else the cloud | The ingest origin, `https://…` or `http://…`                                                        |
+| `host`             | `MIRAFIVE_HOST`, else the cloud | The ingest origin, `https://…` or `http://…`; anything else is reported and nothing is sent         |
 | `flushAt`          | `100`                           | Send as soon as this many events are waiting (1 to 100, the ingest's batch limit)                   |
 | `timeoutMs`        | `3000`                          | Per request                                                                                         |
 | `connectTimeoutMs` | `1000`                          | Per connection (cURL)                                                                               |
@@ -123,7 +125,9 @@ common arguments:
 
 ### `track(event, properties: [], …)`
 
-A custom event. Names starting with `$` are reserved for MIRA.
+A custom event. Names starting with `$` are reserved for MIRA; a name has at most 120 characters
+and no control characters. `userId` and `anonymousId` (and `groupId`) have at most 200 characters:
+a longer one is reported and the event dropped, never cut, since a shorter id is someone else's.
 
 ```php
 $mira->track(event: 'plan_changed', userId: 'user_42', properties: ['from' => 'basic', 'to' => 'pro']);
@@ -140,8 +144,10 @@ Who the user is. PII traits (`email`, `name`, `phone`, `address`, …) are encry
 other trait stays queryable.
 
 `externalIds` are the person's ids in other systems, so connectors can link their money to this
-user: `stripe_customer`, `revenuecat_app_user`, `shopify_customer`, `shopware_customer`. An unknown
-type is reported and dropped; an id over 200 characters is dropped, never cut short.
+user: `stripe_customer`, `revenuecat_app_user`, `shopify_customer`, `shopware_customer`. Ids in
+systems of your own (a CRM, another billing provider) go in as `custom:` and a lowercase slug of up
+to 40 characters, at most 10 per event: `['custom:hubspot' => '123']`. An unknown or malformed type
+is reported and dropped; an id over 200 characters is reported and dropped, never cut short.
 
 ### `group(groupId, userId: null, traits: [], …)`
 
@@ -165,6 +171,10 @@ Money, as `$revenue`. Every call becomes one entry in the project's revenue ledg
 | `refundOf`     | For a refund or dispute: the `entryId` of the money it takes back                                                                                                  |
 | `product`      | The product or plan, for example `premium_monthly`                                                                                                                 |
 | `subscription` | `['id' => …, 'interval' => 'day'\|'week'\|'month'\|'year', 'intervalCount' => 1..36, 'periodStart' => …, 'periodEnd' => …]`                                        |
+| `tax`          | Order detail: the tax (VAT) included in `amount`, in minor units, 0 or more. `amount` stays what the customer paid                                                 |
+| `shipping`     | Order detail: the shipping included in `amount`, in minor units, 0 or more                                                                                         |
+| `discount`     | Order detail: the discount already taken off `amount`, in minor units, 0 or more                                                                                   |
+| `items`        | Order detail: up to 100 lines, `['product' => 'SKU-1', 'variant' => 'L', 'quantity' => 2, 'price' => 2000]`; `price` is one unit, tax included, before the discount |
 | `properties`   | Your own properties                                                                                                                                                |
 
 ```php
@@ -209,13 +219,29 @@ the attribution of the person's acquisition (their first conversion, sign-up, tr
 purchase, set per project), a refund that of the money it takes back.
 
 A float amount is accepted only when it is a whole number (`1999.0`); `19.99` is reported and the
-event is dropped, because money is never rounded silently.
+event is dropped, because money is never rounded silently. Amounts go up to 10^15 either way. Order
+details are stored with the ledger entry; a broken one (a negative tax, a line without a product) is
+reported and the order details are dropped, while the money is still sent.
+
+```php
+// A shop order: 54.90 EUR paid, of which 8.77 tax and 4.90 shipping.
+$mira->revenue(
+    amount: 5490,
+    currency: 'EUR',
+    userId: 'user_42',
+    entryId: 'shop:order:1001',
+    tax: 877,
+    shipping: 490,
+    items: [['product' => 'SKU-1', 'quantity' => 2, 'price' => 2500]],
+);
+```
 
 ### `touchpoint(kind, …)`
 
 A touchpoint that is not a visit, as `$touchpoint`: the answer to "How did you hear about us?", a
 trade fair contact, a redeemed code. The attribution models credit it like a visit. It needs a
-`userId` or an `anonymousId`, and a `channel` or a `source`.
+`userId` or an `anonymousId`, and a `channel` or a `source`. The fields are trimmed and cut to 200
+characters (`answer` to 500), and always fit: your own properties make room for them within the 64.
 
 | Argument                          | Meaning                                                                                                                          |
 | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
@@ -275,7 +301,7 @@ once.
 
 Sends a batch that a `handOff` received, in a queue worker. See [Queues](#queues).
 
-### `checkConnection(): void`
+### `checkConnection(): string`
 
 Proves that the secret key and host work, without sending an event: it asks the ingest's
 `GET /v1/check`, which stores and counts nothing. Returns the key's kind (`secret`).
@@ -313,22 +339,32 @@ What `onError` receives, a `RuntimeException`:
 | `eventIds`     | The `event_id`s that were not delivered                                           |
 | `retryable`    | A network error, a timeout, 408, 429 or 5xx: trying later may work                |
 | `retryAfterMs` | The ingest's `Retry-After`, in milliseconds                                       |
-| `reason`       | The ingest's error code: `unknown_key`, `invalid_batch`, `rate_limited`, …        |
+| `reason`       | The ingest's error code: `unknown_key`, `invalid_batch`, `rate_limited`, …; `config` for a setup problem on your side (a bad host, a public key, a script tag option) |
 
 ### `ScriptTag::render(publicKey, …)`
 
 The browser script tag, exactly as the dashboard shows it: a stub that queues calls made before the
-SDK has loaded, then the SDK. It refuses a secret key (throws `MiraError`), so a misconfigured key
-never reaches a page.
+SDK has loaded, then the SDK from its current major version (`https://cdn.mirafive.io/sdk/v2/mira.js`,
+or `{host}/sdk/v2/mira.js` for another host), which gets fixes but never a breaking release. It
+never throws into the page: a secret key, an unknown option or a host that is not an origin prints
+nothing and goes to `onError` (else `error_log()`) as a `MiraError` with the reason `config`, so a
+misconfigured key never reaches a page and a typo never breaks one.
 
 ```php
 echo MiraFive\ScriptTag::render(
     publicKey: getenv('MIRAFIVE_PUBLIC_KEY') ?: '',
-    consent: 'auto',                    // or granted, denied, analytics (analytics yes, marketing no)
+    consent: 'auto',                    // or granted, denied, analytics (analytics yes, marketing no), shopify
     autocapture: ['forms' => false],    // or false for none; parts: spa, engagement, outbound, downloads, forms
     nonce: $cspNonce,                   // optional
+    onError: fn (MiraFive\MiraError $error) => $logger->error($error->getMessage()),
 );
 ```
+
+To pin one release, take its URL and integrity hash from the dashboard ("Pin this version") and
+pass both: `src: 'https://cdn.mirafive.io/sdk/mira@2.5.0.js', integrity: 'sha384-…'`. The tag then
+carries `integrity` and `crossorigin`, and the browser runs only those exact bytes. `integrity`
+without such a `src` is refused, since the moving URL serves new bytes with every release.
+`consent: 'shopify'` is for a Shopify storefront: the SDK follows Shopify's consent.
 
 ## Context
 
@@ -337,10 +373,14 @@ echo MiraFive\ScriptTag::render(
 | `ip`        | The end user's IP, for geo. Used at ingest and never stored                                                                                                                                                             |
 | `userAgent` | The end user's user agent, for the device                                                                                                                                                                               |
 | `page`      | `['url' => …, 'referrer' => …, 'title' => …]`                                                                                                                                                                           |
-| `app`       | Your app's `name`, `version` and `build`, for events from an app backend                                                                                                                                                |
+| `app`       | Your app's `name`, `version`, `build` and `namespace`, for events from an app backend                                                                                                                                          |
 | `locale`    | The end user's locale, `de-DE`                                                                                                                                                                                          |
 | `timezone`  | The end user's IANA time zone, `Europe/Berlin`                                                                                                                                                                          |
 | `location`  | `['latitude' => …, 'longitude' => …]`: only one your app already has, and only with analytics consent. MIRA rounds it to 2 decimals (about 1 km). An invalid location is dropped and reported; the event still goes out |
+
+Strings are cut to the ingest's limits (URLs 4096 characters, the user agent 1024, the locale 35,
+the time zone 64); an IP address over 45 characters is dropped and reported, since a cut one would
+be someone else's.
 
 ## Consent tiers
 
@@ -445,3 +485,30 @@ php tests/contract/emit.php        # the batches of a fixed scenario, for the wi
 ## License
 
 MIT, Cloo GmbH. See [LICENSE](LICENSE).
+
+## For AI coding assistants
+
+Rules for integrating MIRA FIVE correctly. They hold for every MIRA FIVE SDK.
+
+- **Install:** `composer require mirafive/sdk-php`. In Laravel use `mirafive/sdk-laravel`, in
+  Symfony `mirafive/sdk-symfony` instead: they configure this client and flush after the response.
+- **Keys:** the secret key (`mira_sk_…`) goes only into the server's environment
+  (`MIRAFIVE_SECRET_KEY`), never into a template, a page, JavaScript or a repository. The public
+  key (`mira_pk_…`, `MIRAFIVE_PUBLIC_KEY`) is the only key `ScriptTag::render()` prints. The SDK
+  refuses the wrong key in each place: a public key sends nothing, a secret key prints no tag.
+- **Configure** with the environment (`MIRAFIVE_SECRET_KEY`, `MIRAFIVE_HOST` only for a
+  self-hosted ingest) and `new Mira()`, one client per request or process.
+- **Money** is sent only from the server: integer minor units plus an ISO 4217 currency
+  (`amount: 1999, currency: 'EUR'` is 19.99 EUR), never floats like `19.99`.
+- **Count once:** give money an `entryId` from the payment provider (`stripe:in_123`), so the
+  Stripe connector and retries do not double it. Give business events a stable id:
+  `eventId: Mira::eventIdFor('order:123:paid')`. The same key gives the same id in every SDK.
+- **Personal data** never goes into event names or properties. Use your own user id (not an email)
+  for `identify`; put email, name and phone in its traits, which MIRA FIVE encrypts at rest.
+- **Consent:** server facts (a paid invoice) keep the default `not_applicable`. For what a visitor
+  did, pass what the site's consent banner recorded; never invent consent.
+- **Never block on analytics:** event methods return nothing and never throw. Do not wrap them in
+  `try`, and do not call `flush()` after every event; in a worker or daemon call `flush()` after
+  each job and `shutdown()` before the process exits.
+- **Server events and visitors:** pass the browser's `mira.anonymousId` to your server and set it
+  as `anonymousId` on server events, so a purchase joins the visit and its source.
