@@ -63,3 +63,22 @@ function messages(array $errors): array
 {
     return array_map(static fn (MiraError $error): string => $error->getMessage(), $errors);
 }
+
+/**
+ * Every string in the frames of one class in an error's trace, their arguments among them.
+ *
+ * @param  class-string  $class
+ */
+function traced(Throwable $error, string $class): string
+{
+    $strings = [];
+    $trace = array_filter($error->getTrace(), static fn (array $frame): bool => ($frame['class'] ?? null) === $class);
+
+    array_walk_recursive($trace, static function (mixed $value) use (&$strings): void {
+        if (is_string($value)) {
+            $strings[] = $value;
+        }
+    });
+
+    return implode("\n", $strings);
+}
