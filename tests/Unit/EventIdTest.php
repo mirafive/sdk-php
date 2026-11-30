@@ -5,13 +5,14 @@ declare(strict_types=1);
 use MiraFive\Mira;
 use MiraFive\Uuid;
 
-// Computed with the Node SDK (`bun -e` against sdks/node/src/index.ts, eventIdFor), so PHP and Node
-// give byte-identical ids and cross-language reports of one fact dedupe.
+// @mirafive/protocol's fixtures/event-ids.json and more computed with the Node SDK, so every
+// language gives byte-identical ids and cross-language reports of one fact dedupe.
 dataset('node vectors', [
     'order' => ['order:123:paid', 'dc7e1871-544e-8ba6-bf35-0db3d8768abf'],
     'survey' => ['survey:response_77', '65abb77f-67f1-8ada-9aa0-0ab0e47adedd'],
     'empty' => ['', 'e3b0c442-98fc-8c14-9afb-f4c8996fb924'],
     'unicode' => ['ümlaut:straße:€', '9ddd908f-34b7-8261-a6ed-fff983ec0e84'],
+    'four-byte' => ['ü→🙂', '4e30d08c-1c9b-8cd4-87af-24e700d3708b'],
     'long' => [str_repeat('a', 1000), '41edece4-2d63-88d9-bf51-5a9ba6932e1c'],
 ]);
 

@@ -36,14 +36,15 @@ final class Properties
 
     private stdClass $output;
 
-    private function __construct()
+    private function __construct(private readonly int $maxKeys)
     {
         $this->output = new stdClass;
     }
 
-    public static function clean(mixed $input): stdClass
+    /** @param  int  $maxKeys  fewer than 64 when the caller adds properties of its own */
+    public static function clean(mixed $input, int $maxKeys = self::MAX_KEYS): stdClass
     {
-        $cleaner = new self;
+        $cleaner = new self(min(max(0, $maxKeys), self::MAX_KEYS));
         $cleaner->walk($input, '', 0);
 
         return $cleaner->output;
@@ -66,7 +67,7 @@ final class Properties
     private function walk(mixed $value, string $prefix, int $depth): void
     {
         foreach (self::entries($value) ?? [] as $rawKey => $item) {
-            if ($this->count >= self::MAX_KEYS) {
+            if ($this->count >= $this->maxKeys) {
                 return;
             }
 

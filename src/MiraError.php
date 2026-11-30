@@ -9,8 +9,9 @@ use Throwable;
 
 /**
  * A problem the client reports instead of throwing: invalid input, a batch the ingest refused or
- * never answered, events it rejected. Event methods hand it to `onError` (or the logger); only
- * `deliverPrepared()` and `checkConnection()` throw it.
+ * never answered, events it rejected, a setup problem (`reason` `config`). Event methods and
+ * `ScriptTag::render()` hand it to `onError` (or the logger); only `deliverPrepared()`,
+ * `checkConnection()` and `deletePerson()` throw it.
  */
 final class MiraError extends RuntimeException
 {

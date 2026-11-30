@@ -9,15 +9,27 @@ use MiraFive\MiraError;
 use stdClass;
 
 /**
- * @internal The event's `context` on the wire. Only known fields with usable values are kept; an
- * invalid location would make the ingest reject the whole event, so only the location is dropped,
- * and reported.
+ * @internal The event's `context` on the wire. Only known fields with usable values are kept, cut to
+ * the ingest's limits; an invalid location or IP address would make the ingest reject the whole
+ * event, so only that field is dropped, and reported.
  */
 final class Context
 {
-    private const array PAGE = ['url', 'referrer', 'title'];
+    /** @var array<string, int> */
+    private const array PAGE = ['url' => 4096, 'referrer' => 4096, 'title' => 2048];
 
-    private const array APP = ['name', 'version', 'build'];
+    /** @var array<string, int> */
+    private const array APP = ['name' => 2048, 'version' => 2048, 'build' => 2048, 'namespace' => 2048];
+
+    /** @var array<string, array{0: string, 1: int}> */
+    private const array FIELDS = [
+        'userAgent' => ['user_agent', 1024],
+        'user_agent' => ['user_agent', 1024],
+        'locale' => ['locale', 35],
+        'timezone' => ['timezone', 64],
+    ];
+
+    private const int MAX_IP = 45;
 
     /**
      * @param  array<array-key, mixed>  $given  ip, userAgent, page, app, locale, timezone, location
@@ -27,11 +39,22 @@ final class Context
         $context = new stdClass;
         $context->library = (object) ['name' => Mira::LIBRARY, 'version' => Mira::VERSION];
 
-        foreach (['ip' => 'ip', 'userAgent' => 'user_agent', 'user_agent' => 'user_agent', 'locale' => 'locale', 'timezone' => 'timezone'] as $field => $wire) {
+        $ip = $given['ip'] ?? null;
+
+        if (is_string($ip) && $ip !== '') {
+            // A cut address would be someone else's.
+            if (strlen($ip) <= self::MAX_IP) {
+                $context->ip = Text::valid($ip);
+            } else {
+                $reporter->report(new MiraError("{$event}: context.ip dropped (at most ".self::MAX_IP.' characters)'));
+            }
+        }
+
+        foreach (self::FIELDS as $field => [$wire, $max]) {
             $value = $given[$field] ?? null;
 
             if (is_string($value) && $value !== '') {
-                $context->{$wire} = $value;
+                $context->{$wire} = Text::cut($value, $max);
             }
         }
 
@@ -58,9 +81,9 @@ final class Context
     }
 
     /**
-     * @param  list<string>  $keys
+     * @param  array<string, int>  $limits
      */
-    private static function strings(mixed $value, array $keys): ?stdClass
+    private static function strings(mixed $value, array $limits): ?stdClass
     {
         if (! is_array($value)) {
             return null;
@@ -68,9 +91,9 @@ final class Context
 
         $part = new stdClass;
 
-        foreach ($keys as $key) {
+        foreach ($limits as $key => $max) {
             if (is_string($value[$key] ?? null) && $value[$key] !== '') {
-                $part->{$key} = $value[$key];
+                $part->{$key} = Text::cut($value[$key], $max);
             }
         }
 

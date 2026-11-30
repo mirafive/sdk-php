@@ -7,7 +7,6 @@ namespace MiraFive;
 use Closure;
 use DateTimeImmutable;
 use DateTimeInterface;
-use InvalidArgumentException;
 use MiraFive\Http\CurlTransport;
 use MiraFive\Http\StreamTransport;
 use MiraFive\Http\Transport;
@@ -35,7 +34,7 @@ use Throwable;
  * The event methods never throw: invalid input and delivery problems go to `onError`, else the
  * logger, else `error_log()`, as a `MiraError` with the HTTP status and the affected event ids.
  *
- * @phpstan-type ContextInput array{ip?: string, userAgent?: string, page?: array{url?: string, referrer?: string, title?: string}, app?: array{name?: string, version?: string, build?: string}, locale?: string, timezone?: string, location?: array{latitude: float|int, longitude: float|int}}
+ * @phpstan-type ContextInput array{ip?: string, userAgent?: string, page?: array{url?: string, referrer?: string, title?: string}, app?: array{name?: string, version?: string, build?: string, namespace?: string}, locale?: string, timezone?: string, location?: array{latitude: float|int, longitude: float|int}}
  * @phpstan-type ConsentInput Consent|'not_applicable'|array{analytics: bool|'granted'|'denied'|'unknown', marketing?: bool|'granted'|'denied'|'unknown'}
  * @phpstan-type SubscriptionInput array{id: string, interval?: 'day'|'week'|'month'|'year', intervalCount?: int, periodStart?: DateTimeInterface|int|string, periodEnd?: DateTimeInterface|int|string}
  */
@@ -69,11 +68,19 @@ final class Mira
 
     private const int MAX_ID = 200;
 
+    private const int MAX_NAME = 120;
+
+    /** Integer minor units the ingest takes, either way. */
+    private const int MAX_MINOR = 1_000_000_000_000_000;
+
     /** The ingest origin, without a trailing slash. */
     public readonly string $host;
 
     /** Whether events leave this process: enabled, and with a secret key (or a hand-off). */
     public readonly bool $sends;
+
+    /** Why this client cannot send at all (a bad host, a public key), for the methods that throw. */
+    private readonly ?MiraError $misconfigured;
 
     private readonly Pipeline $pipeline;
 
@@ -86,7 +93,7 @@ final class Mira
 
     /**
      * @param  string|null  $secretKey  the project's secret key (`mira_sk_…`); null reads MIRAFIVE_SECRET_KEY. Never ship it to a browser.
-     * @param  string|null  $host  the ingest origin; null reads MIRAFIVE_HOST, else https://events.mirafive.io
+     * @param  string|null  $host  the ingest origin; null reads MIRAFIVE_HOST, else https://events.mirafive.io. Anything else than an origin is reported and nothing is sent.
      * @param  int  $flushAt  send as soon as this many events are waiting, 1 to 100
      * @param  int  $timeoutMs  per request; requests usually run inside your web request, so keep it short
      * @param  int  $flushDeadlineMs  what one flush may spend on attempts and waits together
@@ -124,20 +131,33 @@ final class Mira
         ?string $stream = null,
     ) {
         $key = trim($secretKey ?? Env::read('MIRAFIVE_SECRET_KEY') ?? '');
-        $this->host = self::origin($host ?? Env::read('MIRAFIVE_HOST') ?? self::DEFAULT_HOST);
+        // Traces record a parameter's current value: keeps the key out of the errors reported below.
+        $secretKey = null;
+        $this->host = rtrim(trim($host ?? Env::read('MIRAFIVE_HOST') ?? self::DEFAULT_HOST), '/');
         $this->clock = $clock;
         $this->reporter = new Reporter($onError === null ? null : $onError(...), $logger);
-        // A public key is refused like a missing one, as in every MIRA FIVE server SDK: it belongs in
-        // browsers, and the ingest would reject revenue and most touchpoints sent with it.
-        $publicKey = str_starts_with($key, self::PUBLIC_KEY_PREFIX);
-        $usable = $key !== '' && ! $publicKey;
-        $this->sends = $enabled && ($usable || $handOff !== null);
 
-        if ($enabled && $publicKey) {
-            $this->reporter->report(new MiraError(
+        // A public key is refused like a missing one, as in every MIRA FIVE server SDK: it belongs in
+        // browsers, and the ingest would reject revenue and most touchpoints sent with it. A queue
+        // hand-off would only carry the events to a worker that cannot send them either.
+        $this->misconfigured = match (true) {
+            preg_match('#^https?://[^/\s]+$#i', $this->host) !== 1 => new MiraError(
+                "the MIRA FIVE host must be an origin such as https://events.mirafive.io, got \"{$this->host}\" (MIRAFIVE_HOST); events are dropped",
+                reason: 'config',
+            ),
+            str_starts_with($key, self::PUBLIC_KEY_PREFIX) => new MiraError(
                 'this is a public key (mira_pk_…): server code needs the project\'s secret key (mira_sk_…); '
                 .'public keys belong in @mirafive/web. Events are dropped.',
-            ));
+                reason: 'config',
+            ),
+            default => null,
+        };
+        $usable = $key !== '' && $this->misconfigured === null;
+        $handOff = $enabled && $this->misconfigured === null ? $handOff : null;
+        $this->sends = $enabled && ($usable || $handOff !== null);
+
+        if ($enabled && $this->misconfigured !== null) {
+            $this->reporter->report($this->misconfigured);
         } elseif ($enabled && $key === '' && $handOff === null) {
             $this->reporter->report(new MiraError('no secret key: pass secretKey or set MIRAFIVE_SECRET_KEY; events will be dropped'));
         }
@@ -165,7 +185,7 @@ final class Mira
             min(max(1, $flushAt), self::MAX_BATCH),
             max(1, $flushDeadlineMs),
             $flushOnShutdown,
-            $enabled ? $handOff : null,
+            $handOff,
         );
     }
 
@@ -229,6 +249,10 @@ final class Mira
                 throw new MiraError("track: \"{$event}\" is reserved (names starting with \$)");
             }
 
+            if (Text::cut($event, self::MAX_NAME) !== $event || preg_match('/\p{Cc}/u', $event) === 1) {
+                throw new MiraError('track: an event name has at most '.self::MAX_NAME.' characters and no control characters');
+            }
+
             $this->push(['type' => 'track', 'event' => $event, 'properties' => Properties::clean($properties)], $userId, $anonymousId, $eventId, $timestamp, $consent, $context);
         });
     }
@@ -289,7 +313,7 @@ final class Mira
                 throw new MiraError('group: groupId is required');
             }
 
-            $this->push(['type' => 'group', 'event' => '$group', 'group_id' => $groupId, 'traits' => Properties::clean($traits)], $userId, $anonymousId, $eventId, $timestamp, $consent, $context);
+            $this->push(['type' => 'group', 'event' => '$group', 'group_id' => self::id('group', 'groupId', $groupId), 'traits' => Properties::clean($traits)], $userId, $anonymousId, $eventId, $timestamp, $consent, $context);
         });
     }
 
@@ -343,10 +367,10 @@ final class Mira
             }
 
             $optional = [
-                'entry_id' => $entryId,
+                'entry_id' => self::id('revenue', 'entryId', $entryId),
                 'kind' => $entryKind,
-                'refund_of' => $refundOf,
-                'product' => $product,
+                'refund_of' => self::id('revenue', 'refundOf', $refundOf),
+                'product' => self::id('revenue', 'product', $product),
                 'subscription' => $subscription === null ? null : $this->subscription($subscription),
             ];
 
@@ -408,7 +432,7 @@ final class Mira
                 throw new MiraError('touchpoint: channel must be one of '.implode(', ', self::TOUCHPOINT_CHANNELS));
             }
 
-            if (($channel ?? '') === '' && trim($source ?? '') === '') {
+            if (($channel ?? '') === '' && Text::trim($source ?? '') === '') {
                 throw new MiraError('touchpoint: a channel or a source is required');
             }
 
@@ -416,18 +440,28 @@ final class Mira
                 throw new MiraError('touchpoint: a userId or an anonymousId is required');
             }
 
-            $cleaned = Properties::clean($properties);
-            $fields = [
+            $given = [
                 'kind' => $kind, 'channel' => $channel, 'source' => $source, 'medium' => $medium,
                 'campaign' => $campaign, 'content' => $content, 'campaign_id' => $campaignId,
                 'ad_group_id' => $adGroupId, 'ad_id' => $adId, 'code' => $code, 'answer' => $answer,
                 'external_ref' => $externalRef,
             ];
+            $fields = [];
+
+            // The ingest trims these and refuses longer ones; the answer is free text and may be longer.
+            foreach ($given as $name => $value) {
+                $value = Text::cut(Text::trim($value ?? ''), $name === 'answer' ? 500 : self::MAX_ID);
+
+                if ($value !== '') {
+                    $fields[$name] = $value;
+                }
+            }
+
+            // The touchpoint's own fields count towards the 64 properties, so they always fit.
+            $cleaned = Properties::clean($properties, Properties::MAX_KEYS - count($fields));
 
             foreach ($fields as $name => $value) {
-                if ($value !== null && $value !== '') {
-                    $cleaned->{$name} = $value;
-                }
+                $cleaned->{$name} = $value;
             }
 
             $this->push(['type' => 'track', 'event' => '$touchpoint', 'properties' => $cleaned], $userId, $anonymousId, $eventId, $timestamp, $consent, $context);
@@ -454,6 +488,8 @@ final class Mira
      */
     public function deliverPrepared(string $payload): BatchResult
     {
+        $this->refuseMisconfigured();
+
         return $this->pipeline->send(Batch::parse($payload));
     }
 
@@ -467,6 +503,8 @@ final class Mira
      */
     public function checkConnection(): string
     {
+        $this->refuseMisconfigured();
+
         return $this->pipeline->check();
     }
 
@@ -499,6 +537,8 @@ final class Mira
         if (Text::valid($userId) !== $userId || Text::cut($userId, self::MAX_ID) !== $userId) {
             throw new MiraError('deletePerson: userId must be valid UTF-8 of at most '.self::MAX_ID.' characters', reason: 'invalid_input');
         }
+
+        $this->refuseMisconfigured();
 
         return $this->pipeline->erase($userId);
     }
@@ -538,6 +578,9 @@ final class Mira
         $event['context'] = Context::build($given, $name, $this->reporter);
         $event['consent'] = Consent::from($consent ?? $this->defaults['consent'] ?? null)->toWire();
 
+        $userId = self::id($name, 'userId', $userId);
+        $anonymousId = self::id($name, 'anonymousId', $anonymousId);
+
         if ($userId !== null && $userId !== '') {
             $event['user_id'] = $userId;
         }
@@ -561,14 +604,44 @@ final class Mira
         $ids = [];
 
         foreach ($input as $type => $value) {
+            $type = (string) $type;
+
             if (! in_array($type, self::EXTERNAL_ID_TYPES, true)) {
                 $this->reporter->report(new MiraError("identify: unknown external id type \"{$type}\" dropped (known: ".implode(', ', self::EXTERNAL_ID_TYPES).')'));
-            } elseif (is_string($value) && trim($value) !== '' && Text::cut($value, self::MAX_ID) === $value) {
+            } elseif (! is_string($value) || Text::trim($value) === '' || Text::cut($value, self::MAX_ID) !== $value) {
+                if ($value !== null && $value !== '') {
+                    $this->reporter->report(new MiraError("identify: external id {$type} dropped: an id is a string of 1 to ".self::MAX_ID.' characters'));
+                }
+            } else {
                 $ids[$type] = $value;
             }
         }
 
         return $ids;
+    }
+
+    /**
+     * An id as the ingest takes it: never cut short, since a shorter id is someone else's.
+     *
+     * @throws MiraError
+     */
+    private static function id(string $event, string $field, ?string $value): ?string
+    {
+        if ($value !== null && Text::cut($value, self::MAX_ID) !== $value) {
+            throw new MiraError("{$event}: {$field} must be valid UTF-8 of at most ".self::MAX_ID.' characters');
+        }
+
+        return $value;
+    }
+
+    /**
+     * @throws MiraError
+     */
+    private function refuseMisconfigured(): void
+    {
+        if ($this->misconfigured !== null) {
+            throw $this->misconfigured;
+        }
     }
 
     /**
@@ -584,6 +657,8 @@ final class Mira
         if (! is_string($id) || trim($id) === '') {
             throw new MiraError('revenue: subscription.id is required');
         }
+
+        self::id('revenue', 'subscription.id', $id);
 
         $subscription = ['id' => $id];
         $interval = $input['interval'] ?? null;
@@ -628,31 +703,20 @@ final class Mira
      */
     private static function minor(string $field, int|float $value): int
     {
-        if (is_int($value)) {
+        if (is_int($value) && abs($value) <= self::MAX_MINOR) {
             return $value;
         }
 
-        if (is_finite($value) && floor($value) === $value && abs($value) <= 2 ** 53) {
+        if (is_float($value) && is_finite($value) && floor($value) === $value && abs($value) <= self::MAX_MINOR) {
             return (int) $value;
         }
 
-        throw new MiraError("revenue: {$field} must be an integer in minor units (1999 for 19.99)");
+        throw new MiraError("revenue: {$field} must be an integer in minor units (1999 for 19.99), at most 10^15 either way");
     }
 
     private function now(): DateTimeImmutable
     {
         return $this->clock?->now() ?? new DateTimeImmutable;
-    }
-
-    private static function origin(string $host): string
-    {
-        $host = rtrim(trim($host), '/');
-
-        if (preg_match('#^https?://[^/\s]+$#i', $host) !== 1) {
-            throw new InvalidArgumentException("MIRA FIVE host must be an origin such as https://events.mirafive.io, got \"{$host}\"");
-        }
-
-        return $host;
     }
 
     /**

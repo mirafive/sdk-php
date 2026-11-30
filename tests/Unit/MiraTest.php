@@ -145,6 +145,47 @@ it('keeps known context fields and drops only an invalid location', function ():
         ->and(messages($this->errors))->toBe(['far_away: location dropped (latitude -90..90, longitude -180..180)']);
 });
 
+it('refuses event names and ids the ingest would reject', function (): void {
+    $this->mira->track(str_repeat('n', 121), userId: 'u');
+    $this->mira->track("line\nbreak", userId: 'u');
+    $this->mira->track('ok', userId: str_repeat('u', 201));
+    $this->mira->track('ok', anonymousId: str_repeat('a', 201));
+    $this->mira->group(str_repeat('g', 201), userId: 'u');
+    $this->mira->track(str_repeat('ü', 120), userId: str_repeat('🙂', 100));
+    $this->mira->flush();
+
+    expect(messages($this->errors))->toBe([
+        'track: an event name has at most 120 characters and no control characters',
+        'track: an event name has at most 120 characters and no control characters',
+        'ok: userId must be valid UTF-8 of at most 200 characters',
+        'ok: anonymousId must be valid UTF-8 of at most 200 characters',
+        'group: groupId must be valid UTF-8 of at most 200 characters',
+    ])->and(sent($this->transport))->toHaveCount(1);
+});
+
+it('cuts context to the ingest\'s limits and drops an overlong IP', function (): void {
+    $this->mira->track('a', context: [
+        'ip' => str_repeat('1', 46),
+        'userAgent' => str_repeat('u', 1100),
+        'locale' => str_repeat('l', 40),
+        'timezone' => str_repeat('t', 70),
+        'page' => ['url' => 'https://shop.example/'.str_repeat('p', 5000), 'title' => str_repeat('t', 3000)],
+        'app' => ['name' => 'App', 'namespace' => 'com.example.app'],
+    ]);
+    $this->mira->flush();
+
+    $context = sent($this->transport)[0]['context'];
+
+    expect($context)->not->toHaveKey('ip')
+        ->and(strlen($context['user_agent']))->toBe(1024)
+        ->and(strlen($context['locale']))->toBe(35)
+        ->and(strlen($context['timezone']))->toBe(64)
+        ->and(strlen($context['page']['url']))->toBe(4096)
+        ->and(strlen($context['page']['title']))->toBe(2048)
+        ->and($context['app'])->toBe(['name' => 'App', 'namespace' => 'com.example.app'])
+        ->and(messages($this->errors))->toBe(['a: context.ip dropped (at most 45 characters)']);
+});
+
 it('sends identify with known external ids only', function (): void {
     $this->mira->identify('user_42', traits: ['email' => 'ada@example.com', 'plan' => ['name' => 'pro']], externalIds: [
         'stripe_customer' => 'cus_123',
@@ -162,7 +203,10 @@ it('sends identify with known external ids only', function (): void {
         'user_id' => 'user_42',
         'traits' => ['email' => 'ada@example.com', 'plan.name' => 'pro'],
         'external_ids' => ['stripe_customer' => 'cus_123'],
-    ])->and(messages($this->errors)[0])->toStartWith('identify: unknown external id type "paypal" dropped');
+    ])->and(messages($this->errors))->toBe([
+        'identify: external id revenuecat_app_user dropped: an id is a string of 1 to 200 characters',
+        'identify: unknown external id type "paypal" dropped (known: stripe_customer, revenuecat_app_user, shopify_customer, shopware_customer)',
+    ]);
 });
 
 it('leaves external_ids out when none is usable', function (): void {
@@ -221,13 +265,15 @@ it('sends revenue with every ledger field, and not the deprecated fee and tax', 
                 'period_end' => '2027-02-08T00:00:00.000Z',
             ],
         ],
-    ])->and($payment['revenue'])->not->toHaveKeys(['fee', 'tax'])->and($refund['revenue'])->toBe([
-        'amount' => -999,
-        'currency' => 'EUR',
-        'entry_id' => 'revenuecat:txn_1:refund',
-        'kind' => 'refund',
-        'refund_of' => 'revenuecat:txn_1',
-    ])->and($this->errors)->toBe([]);
+    ])
+        ->and($payment['revenue'])->not->toHaveKeys(['fee', 'tax'])
+        ->and($refund['revenue'])->toBe([
+            'amount' => -999,
+            'currency' => 'EUR',
+            'entry_id' => 'revenuecat:txn_1:refund',
+            'kind' => 'refund',
+            'refund_of' => 'revenuecat:txn_1',
+        ])->and($this->errors)->toBe([]);
 });
 
 it('refuses revenue that is not in integer minor units or misses a field', function (): void {
@@ -238,16 +284,20 @@ it('refuses revenue that is not in integer minor units or misses a field', funct
     $this->mira->revenue(amount: 1999, currency: 'EUR', subscription: ['id' => 's', 'interval' => 'fortnight']);
     $this->mira->revenue(amount: 1999, currency: 'EUR', subscription: ['id' => 's', 'intervalCount' => 0]);
     $this->mira->revenue(amount: NAN, currency: 'EUR');
+    $this->mira->revenue(amount: PHP_INT_MAX, currency: 'EUR');
+    $this->mira->revenue(amount: 1999, currency: 'EUR', entryId: str_repeat('x', 201));
     $this->mira->flush();
 
     expect(messages($this->errors))->toBe([
-        'revenue: amount must be an integer in minor units (1999 for 19.99)',
+        'revenue: amount must be an integer in minor units (1999 for 19.99), at most 10^15 either way',
         'revenue: currency must be an ISO 4217 code',
         'revenue: entryKind must be one of charge, subscription_payment, refund, dispute, dispute_won',
         'revenue: subscription.id is required',
         'revenue: subscription.interval must be one of day, week, month, year',
         'revenue: subscription.intervalCount must be an integer from 1 to 36',
-        'revenue: amount must be an integer in minor units (1999 for 19.99)',
+        'revenue: amount must be an integer in minor units (1999 for 19.99), at most 10^15 either way',
+        'revenue: amount must be an integer in minor units (1999 for 19.99), at most 10^15 either way',
+        'revenue: entryId must be valid UTF-8 of at most 200 characters',
     ])->and($this->transport->requests())->toBe([]);
 });
 
@@ -288,6 +338,24 @@ it('sends a touchpoint with its fields over the properties', function (): void {
             'external_ref' => 'hubspot:1',
         ],
     ]);
+});
+
+it('keeps a touchpoint within the ingest\'s limits', function (): void {
+    $properties = [];
+
+    foreach (range(1, 70) as $index) {
+        $properties["p{$index}"] = $index;
+    }
+
+    $this->mira->touchpoint('survey', userId: 'u', source: "  podcast\u{3000}", campaign: str_repeat('c', 250), answer: str_repeat('a', 600), properties: $properties);
+    $this->mira->flush();
+
+    $sent = sent($this->transport)[0]['properties'];
+
+    expect($sent)->toHaveCount(64)
+        ->and($sent)->toMatchArray(['kind' => 'survey', 'source' => 'podcast', 'campaign' => str_repeat('c', 200), 'answer' => str_repeat('a', 500)])
+        ->and($sent)->toHaveKey('p60')
+        ->and($sent)->not->toHaveKey('p61');
 });
 
 it('refuses a touchpoint without kind, channel or source, or person', function (): void {
@@ -368,9 +436,38 @@ it('defaults to the MIRA FIVE ingest', function (): void {
     expect(client($this->transport, $this->errors, ['host' => null])->host)->toBe('https://events.mirafive.io');
 });
 
-it('refuses a host that is not an origin', function (): void {
-    new Mira(secretKey: 'mira_sk_x', host: 'events.mirafive.io');
-})->throws(InvalidArgumentException::class);
+it('reports a host that is not an origin, sends nothing and never throws from the constructor', function (): void {
+    $errors = [];
+    $queued = [];
+    $mira = client($this->transport, $errors, ['host' => 'https://events.mirafive.io/v1', 'handOff' => function (string $payload) use (&$queued): void {
+        $queued[] = $payload;
+    }]);
+    $mira->track('a');
+    $mira->flush();
+
+    expect($mira->sends)->toBeFalse()
+        ->and($queued)->toBe([])
+        ->and($this->transport->requests())->toBe([])
+        ->and(messages($errors))->toBe(['the MIRA FIVE host must be an origin such as https://events.mirafive.io, got "https://events.mirafive.io/v1" (MIRAFIVE_HOST); events are dropped'])
+        ->and(traced($errors[0], Mira::class))->not->toContain('mira_sk_test')
+        ->and(fn () => $mira->checkConnection())->toThrow(MiraError::class, 'must be an origin')
+        ->and(fn () => $mira->deletePerson('u1'))->toThrow(MiraError::class, 'must be an origin');
+});
+
+it('hands nothing to a queue with a public key', function (): void {
+    $errors = [];
+    $queued = [];
+    $mira = client($this->transport, $errors, ['secretKey' => 'mira_pk_live_123', 'handOff' => function (string $payload) use (&$queued): void {
+        $queued[] = $payload;
+    }]);
+    $mira->track('a');
+    $mira->flush();
+
+    expect($mira->sends)->toBeFalse()
+        ->and($queued)->toBe([])
+        ->and(messages($errors)[0])->toStartWith('this is a public key (mira_pk_…)')
+        ->and(fn () => $mira->deliverPrepared('{}'))->toThrow(MiraError::class, 'public key');
+});
 
 it('refuses a public key clearly and sends nothing', function (): void {
     $errors = [];

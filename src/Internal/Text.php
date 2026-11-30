@@ -22,6 +22,14 @@ final class Text
         return is_string($decoded) ? $decoded : '';
     }
 
+    /** Without the whitespace JavaScript's `trim()` removes, which is what the ingest does. */
+    public static function trim(string $value): string
+    {
+        $trimmed = preg_replace('/^[\p{Zs}\t\n\x{0B}\f\r\x{FEFF}\x{2028}\x{2029}]+|[\p{Zs}\t\n\x{0B}\f\r\x{FEFF}\x{2028}\x{2029}]+$/Du', '', self::valid($value));
+
+        return $trimmed ?? trim($value);
+    }
+
     /** At most `$max` UTF-16 code units, cut at a character boundary. */
     public static function cut(string $value, int $max): string
     {
