@@ -186,6 +186,28 @@ it('cuts context to the ingest\'s limits and drops an overlong IP', function ():
         ->and(messages($this->errors))->toBe(['a: context.ip dropped (at most 45 characters)']);
 });
 
+it('sends custom external ids exactly as the ingest takes them', function (): void {
+    $ids = ['stripe_customer' => 'cus_1', 'custom:hubspot' => '123', 'custom:Bad' => 'x', 'custom:own_crm' => str_repeat('i', 201)];
+
+    foreach (range(1, 11) as $index) {
+        $ids["custom:crm{$index}"] = "id{$index}";
+    }
+
+    $this->mira->identify('user_42', externalIds: $ids);
+    $this->mira->flush();
+
+    $sent = sent($this->transport)[0]['external_ids'];
+
+    expect(array_keys($sent))->toBe(['stripe_customer', 'custom:hubspot', ...array_map(static fn (int $index): string => "custom:crm{$index}", range(1, 9))])
+        ->and($sent['custom:hubspot'])->toBe('123')
+        ->and(messages($this->errors))->toBe([
+            'identify: external id type "custom:Bad" dropped: a custom type is custom: and a lowercase slug of up to 40 characters (custom:hubspot)',
+            'identify: external id custom:own_crm dropped: an id is a string of 1 to 200 characters',
+            'identify: external id custom:crm10 dropped: at most 10 custom ids per event',
+            'identify: external id custom:crm11 dropped: at most 10 custom ids per event',
+        ]);
+});
+
 it('sends identify with known external ids only', function (): void {
     $this->mira->identify('user_42', traits: ['email' => 'ada@example.com', 'plan' => ['name' => 'pro']], externalIds: [
         'stripe_customer' => 'cus_123',
@@ -205,7 +227,7 @@ it('sends identify with known external ids only', function (): void {
         'external_ids' => ['stripe_customer' => 'cus_123'],
     ])->and(messages($this->errors))->toBe([
         'identify: external id revenuecat_app_user dropped: an id is a string of 1 to 200 characters',
-        'identify: unknown external id type "paypal" dropped (known: stripe_customer, revenuecat_app_user, shopify_customer, shopware_customer)',
+        'identify: unknown external id type "paypal" dropped (known: stripe_customer, revenuecat_app_user, shopify_customer, shopware_customer, or custom:<slug>)',
     ]);
 });
 
@@ -229,7 +251,7 @@ it('sends group events', function (): void {
     ]);
 });
 
-it('sends revenue with every ledger field, and not the deprecated fee and tax', function (): void {
+it('sends revenue with every ledger field and the tax, not the deprecated fee', function (): void {
     $this->mira->revenue(
         amount: 999,
         currency: 'eur',
@@ -264,9 +286,10 @@ it('sends revenue with every ledger field, and not the deprecated fee and tax', 
                 'period_start' => '2026-11-08T00:00:00.000Z',
                 'period_end' => '2027-02-08T00:00:00.000Z',
             ],
+            'tax' => 160,
         ],
     ])
-        ->and($payment['revenue'])->not->toHaveKeys(['fee', 'tax'])
+        ->and($payment['revenue'])->not->toHaveKey('fee')
         ->and($refund['revenue'])->toBe([
             'amount' => -999,
             'currency' => 'EUR',
@@ -300,6 +323,54 @@ it('refuses revenue that is not in integer minor units or misses a field', funct
         'revenue: entryId must be valid UTF-8 of at most 200 characters',
     ])->and($this->transport->requests())->toBe([]);
 });
+
+it('sends order details as the ingest reads them', function (): void {
+    $this->mira->revenue(
+        amount: 5490,
+        currency: 'EUR',
+        entryId: 'shopify:order:1001',
+        tax: 877,
+        shipping: 490.0,
+        discount: 0,
+        items: [
+            ['product' => ' SKU-1 ', 'variant' => 'L', 'quantity' => 2, 'price' => 2000],
+            ['product' => 'SKU-2', 'variant' => "\u{00A0}", 'price' => 1000],
+        ],
+    );
+    $this->mira->revenue(amount: 100, currency: 'EUR', items: []);
+    $this->mira->flush();
+
+    [$order, $plain] = sent($this->transport);
+
+    expect($order['revenue'])->toBe([
+        'amount' => 5490,
+        'currency' => 'EUR',
+        'entry_id' => 'shopify:order:1001',
+        'tax' => 877,
+        'shipping' => 490,
+        'discount' => 0,
+        'items' => [
+            ['product' => 'SKU-1', 'variant' => 'L', 'quantity' => 2, 'price' => 2000],
+            ['product' => 'SKU-2', 'price' => 1000],
+        ],
+    ])->and($plain['revenue'])->toBe(['amount' => 100, 'currency' => 'EUR'])
+        ->and($this->errors)->toBe([]);
+});
+
+it('drops broken order details, reports them and still sends the money', function (array $order, string $problem): void {
+    $this->mira->revenue(...['amount' => -999, 'currency' => 'EUR', 'entryKind' => 'refund', ...$order]);
+    $this->mira->flush();
+
+    expect(sent($this->transport)[0]['revenue'])->toBe(['amount' => -999, 'currency' => 'EUR', 'kind' => 'refund'])
+        ->and(messages($this->errors))->toBe(["revenue: {$problem}; the order details were dropped, the revenue is sent"]);
+})->with([
+    'negative tax' => [['tax' => -160, 'shipping' => 10], 'tax must be 0 or more, in minor units'],
+    'fractional shipping' => [['shipping' => 4.5], 'shipping must be an integer in minor units (1999 for 19.99), at most 10^15 either way'],
+    'item without product' => [['items' => [['product' => ' ', 'price' => 1]]], 'items.0.product is required, at most 2048 characters'],
+    'item without price' => [['items' => [['product' => 'a']]], 'items.0.price is required, in minor units'],
+    'zero quantity' => [['items' => [['product' => 'a', 'price' => 1, 'quantity' => 0]]], 'items.0.quantity must be an integer from 1 to 1000000'],
+    'too many items' => [['items' => array_fill(0, 101, ['product' => 'a', 'price' => 1])], 'items is a list of at most 100 order lines'],
+]);
 
 it('sends a touchpoint with its fields over the properties', function (): void {
     $this->mira->touchpoint(

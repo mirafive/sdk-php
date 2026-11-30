@@ -37,6 +37,7 @@ use Throwable;
  * @phpstan-type ContextInput array{ip?: string, userAgent?: string, page?: array{url?: string, referrer?: string, title?: string}, app?: array{name?: string, version?: string, build?: string, namespace?: string}, locale?: string, timezone?: string, location?: array{latitude: float|int, longitude: float|int}}
  * @phpstan-type ConsentInput Consent|'not_applicable'|array{analytics: bool|'granted'|'denied'|'unknown', marketing?: bool|'granted'|'denied'|'unknown'}
  * @phpstan-type SubscriptionInput array{id: string, interval?: 'day'|'week'|'month'|'year', intervalCount?: int, periodStart?: DateTimeInterface|int|string, periodEnd?: DateTimeInterface|int|string}
+ * @phpstan-type OrderItemInput array{product: string, variant?: string|null, quantity?: int, price: int|float}
  */
 final class Mira
 {
@@ -55,6 +56,15 @@ final class Mira
 
     public const array EXTERNAL_ID_TYPES = ['stripe_customer', 'revenuecat_app_user', 'shopify_customer', 'shopware_customer'];
 
+    /** A person's id in a system of your own, next to the known types: `custom:` and a lowercase slug (`custom:hubspot`). */
+    public const string CUSTOM_ID_PREFIX = 'custom:';
+
+    /** The ingest refuses an event with more custom ids. */
+    public const int MAX_CUSTOM_IDS = 10;
+
+    /** The ingest refuses an order with more items. */
+    public const int MAX_ORDER_ITEMS = 100;
+
     public const array REVENUE_KINDS = ['charge', 'subscription_payment', 'refund', 'dispute', 'dispute_won'];
 
     public const array BILLING_INTERVALS = ['day', 'week', 'month', 'year'];
@@ -69,6 +79,8 @@ final class Mira
     private const int MAX_ID = 200;
 
     private const int MAX_NAME = 120;
+
+    private const int MAX_TEXT = 2048;
 
     /** Integer minor units the ingest takes, either way. */
     private const int MAX_MINOR = 1_000_000_000_000_000;
@@ -261,7 +273,7 @@ final class Mira
      * Who the user is, with traits. PII traits (email, name, phone, …) are encrypted at rest by MIRA.
      *
      * @param  array<array-key, mixed>|object  $traits
-     * @param  array<string, string>  $externalIds  the person's ids in other systems, so connectors link their money to this user: stripe_customer, revenuecat_app_user, shopify_customer, shopware_customer
+     * @param  array<string, string>  $externalIds  the person's ids in other systems, so connectors link their money to this user: stripe_customer, revenuecat_app_user, shopify_customer, shopware_customer; and up to 10 of your own, as `custom:` and a lowercase slug (`custom:hubspot`)
      * @param  ConsentInput|null  $consent
      * @param  ContextInput|null  $context
      */
@@ -327,10 +339,13 @@ final class Mira
      * @param  string|null  $entryId  the provider object this money belongs to (`stripe:in_123`, `crm:case-81`)
      * @param  'charge'|'subscription_payment'|'refund'|'dispute'|'dispute_won'|null  $entryKind  default: subscription_payment with a subscription, refund for a negative amount, else charge
      * @param  int|float|null  $fee  deprecated since 2.1.0: not sent, MIRA FIVE counts what the customer paid; removed in 3.0.0
-     * @param  int|float|null  $tax  deprecated since 2.1.0: not sent, MIRA FIVE counts what the customer paid; removed in 3.0.0
+     * @param  int|float|null  $tax  the tax (VAT) included in `amount`, in minor units, 0 or more; an order detail: `amount` stays what the customer paid
      * @param  string|null  $refundOf  for a refund or dispute: the entryId of the money it takes back
      * @param  string|null  $product  the product or plan, for example premium_monthly
      * @param  SubscriptionInput|null  $subscription  the subscription this payment renews, and the period it pays for
+     * @param  int|float|null  $shipping  the shipping included in `amount`, in minor units, 0 or more
+     * @param  int|float|null  $discount  the discount already taken off `amount`, in minor units, 0 or more
+     * @param  list<OrderItemInput>|null  $items  the order's lines, at most 100: product (id or SKU), variant, quantity (default 1), price of one in minor units, tax included, before the order's discount
      * @param  array<array-key, mixed>|object  $properties
      * @param  ConsentInput|null  $consent
      * @param  ContextInput|null  $context
@@ -352,8 +367,11 @@ final class Mira
         DateTimeInterface|int|string|null $timestamp = null,
         Consent|string|array|null $consent = null,
         ?array $context = null,
+        int|float|null $shipping = null,
+        int|float|null $discount = null,
+        ?array $items = null,
     ): void {
-        $this->safely(function () use ($amount, $currency, $userId, $anonymousId, $entryId, $entryKind, $refundOf, $product, $subscription, $properties, $eventId, $timestamp, $consent, $context): void {
+        $this->safely(function () use ($amount, $currency, $userId, $anonymousId, $entryId, $entryKind, $tax, $refundOf, $product, $subscription, $properties, $eventId, $timestamp, $consent, $context, $shipping, $discount, $items): void {
             $revenue = ['amount' => self::minor('amount', $amount)];
 
             if (preg_match('/^[A-Za-z]{3}$/', $currency) !== 1) {
@@ -378,6 +396,13 @@ final class Mira
                 if ($value !== null && $value !== '') {
                     $revenue[$name] = $value;
                 }
+            }
+
+            // A broken order detail must not cost the money: the ingest would refuse the whole event.
+            try {
+                $revenue = [...$revenue, ...self::order($tax, $shipping, $discount, $items ?? [])];
+            } catch (MiraError $error) {
+                $this->reporter->report(new MiraError($error->getMessage().'; the order details were dropped, the revenue is sent'));
             }
 
             $this->push(['type' => 'track', 'event' => '$revenue', 'properties' => Properties::clean($properties), 'revenue' => $revenue], $userId, $anonymousId, $eventId, $timestamp, $consent, $context);
@@ -593,8 +618,8 @@ final class Mira
     }
 
     /**
-     * Known types with usable values only. An id is never cut short: a truncated id would link the
-     * money to the wrong person, so an overlong one is dropped.
+     * Known types and custom ones with usable values only, as the ingest takes them. An id is never
+     * cut short: a truncated id would link the money to the wrong person, so an overlong one is dropped.
      *
      * @param  array<array-key, mixed>  $input
      * @return array<string, string>
@@ -602,22 +627,133 @@ final class Mira
     private function externalIds(array $input): array
     {
         $ids = [];
+        $custom = 0;
 
         foreach ($input as $type => $value) {
             $type = (string) $type;
+            $isCustom = str_starts_with($type, self::CUSTOM_ID_PREFIX);
 
-            if (! in_array($type, self::EXTERNAL_ID_TYPES, true)) {
-                $this->reporter->report(new MiraError("identify: unknown external id type \"{$type}\" dropped (known: ".implode(', ', self::EXTERNAL_ID_TYPES).')'));
+            if (! $isCustom && ! in_array($type, self::EXTERNAL_ID_TYPES, true)) {
+                $this->reporter->report(new MiraError("identify: unknown external id type \"{$type}\" dropped (known: ".implode(', ', self::EXTERNAL_ID_TYPES).', or custom:<slug>)'));
+            } elseif ($isCustom && preg_match('/^custom:[a-z0-9][a-z0-9_-]{0,39}\z/', $type) !== 1) {
+                $this->reporter->report(new MiraError("identify: external id type \"{$type}\" dropped: a custom type is custom: and a lowercase slug of up to 40 characters (custom:hubspot)"));
             } elseif (! is_string($value) || Text::trim($value) === '' || Text::cut($value, self::MAX_ID) !== $value) {
                 if ($value !== null && $value !== '') {
                     $this->reporter->report(new MiraError("identify: external id {$type} dropped: an id is a string of 1 to ".self::MAX_ID.' characters'));
                 }
+            } elseif ($isCustom && $custom >= self::MAX_CUSTOM_IDS) {
+                $this->reporter->report(new MiraError("identify: external id {$type} dropped: at most ".self::MAX_CUSTOM_IDS.' custom ids per event'));
             } else {
+                $custom += $isCustom ? 1 : 0;
                 $ids[$type] = $value;
             }
         }
 
         return $ids;
+    }
+
+    /**
+     * The order details next to `amount`, exactly as the ingest checks them, or none.
+     *
+     * @param  array<array-key, mixed>  $items
+     * @return array<string, int|list<array<string, string|int>>>
+     *
+     * @throws MiraError
+     */
+    private static function order(int|float|null $tax, int|float|null $shipping, int|float|null $discount, array $items): array
+    {
+        $order = [];
+
+        foreach (['tax' => $tax, 'shipping' => $shipping, 'discount' => $discount] as $field => $value) {
+            if ($value !== null) {
+                $order[$field] = self::price($field, $value);
+            }
+        }
+
+        if ($items === []) {
+            return $order;
+        }
+
+        if (! array_is_list($items) || count($items) > self::MAX_ORDER_ITEMS) {
+            throw new MiraError('revenue: items is a list of at most '.self::MAX_ORDER_ITEMS.' order lines');
+        }
+
+        $order['items'] = [];
+
+        foreach ($items as $index => $item) {
+            $order['items'][] = self::orderItem("items.{$index}", $item);
+        }
+
+        return $order;
+    }
+
+    /**
+     * @return array<string, string|int>
+     *
+     * @throws MiraError
+     */
+    private static function orderItem(string $path, mixed $item): array
+    {
+        if (! is_array($item)) {
+            throw new MiraError("revenue: {$path} must be an array with product and price");
+        }
+
+        $product = is_string($item['product'] ?? null) ? Text::trim($item['product']) : '';
+
+        if ($product === '' || Text::cut($product, self::MAX_TEXT) !== $product) {
+            throw new MiraError("revenue: {$path}.product is required, at most ".self::MAX_TEXT.' characters');
+        }
+
+        $price = $item['price'] ?? null;
+
+        if (! is_int($price) && ! is_float($price)) {
+            throw new MiraError("revenue: {$path}.price is required, in minor units");
+        }
+
+        $line = ['product' => $product];
+        $variant = $item['variant'] ?? null;
+
+        if ($variant !== null && ! is_string($variant)) {
+            throw new MiraError("revenue: {$path}.variant must be a string");
+        }
+
+        $variant = Text::trim($variant ?? '');
+
+        if ($variant !== '') {
+            if (Text::cut($variant, self::MAX_TEXT) !== $variant) {
+                throw new MiraError("revenue: {$path}.variant has at most ".self::MAX_TEXT.' characters');
+            }
+
+            $line['variant'] = $variant;
+        }
+
+        $quantity = $item['quantity'] ?? null;
+
+        if ($quantity !== null) {
+            if (! is_int($quantity) || $quantity < 1 || $quantity > 1_000_000) {
+                throw new MiraError("revenue: {$path}.quantity must be an integer from 1 to 1000000");
+            }
+
+            $line['quantity'] = $quantity;
+        }
+
+        $line['price'] = self::price("{$path}.price", $price);
+
+        return $line;
+    }
+
+    /**
+     * @throws MiraError
+     */
+    private static function price(string $field, int|float $value): int
+    {
+        $minor = self::minor($field, $value);
+
+        if ($minor < 0) {
+            throw new MiraError("revenue: {$field} must be 0 or more, in minor units");
+        }
+
+        return $minor;
     }
 
     /**

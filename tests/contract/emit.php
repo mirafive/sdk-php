@@ -120,6 +120,13 @@ $mira->revenue(
     entryId: 'stripe:in_123',
     entryKind: 'charge',
     product: 'lifetime',
+    tax: 782,
+    shipping: 490,
+    discount: 500,
+    items: [
+        ['product' => 'SKU-LIFETIME', 'variant' => 'gift', 'quantity' => 2, 'price' => 2455],
+        ['product' => 'SKU-CARD', 'price' => 0],
+    ],
     properties: ['coupon' => 'WELCOME10'],
     eventId: Mira::eventIdFor('order:123:paid'),
     timestamp: '2026-11-08T08:10:00Z',
