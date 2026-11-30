@@ -271,6 +271,16 @@ $mira->touchpoint(kind: 'offline', userId: 'user_42', channel: 'referral', sourc
 $mira->touchpoint(kind: 'code', userId: 'user_42', channel: 'affiliate', source: 'partner_x', code: 'PARTNER20');
 ```
 
+### `retract(eventId, reason: null)`
+
+Withdraws an event you sent before, as `$retract`: a lead your CRM deleted or marked as spam. Every
+report then reads as if the event was never sent. Give the event an `eventId` of your own when you
+send it, so you can name it later. `reason` is `duplicate`, `spam`, `test` or `other`.
+
+```php
+$mira->retract(Mira::eventIdFor('lead:81'), 'spam');
+```
+
 ### `with(userId: null, anonymousId: null, consent: null, context: null)`
 
 A client that fills in these values for every event; the call's own values win, and `context` is

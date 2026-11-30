@@ -71,6 +71,8 @@ final class Mira
 
     public const array TOUCHPOINT_KINDS = ['survey', 'offline', 'code', 'custom'];
 
+    public const array RETRACT_REASONS = ['duplicate', 'spam', 'test', 'other'];
+
     public const array TOUCHPOINT_CHANNELS = [
         'paid_search', 'paid_social', 'paid_other', 'organic_search', 'organic_social', 'ai_assistant',
         'email', 'affiliate', 'display', 'video', 'qr', 'app_store', 'referral', 'direct',
@@ -490,6 +492,33 @@ final class Mira
             }
 
             $this->push(['type' => 'track', 'event' => '$touchpoint', 'properties' => $cleaned], $userId, $anonymousId, $eventId, $timestamp, $consent, $context);
+        });
+    }
+
+    /**
+     * Withdraws an event sent before, as `$retract`: a lead your CRM deleted or marked as spam. Every
+     * report then reads as if the event was never sent. Pass the `eventId` the event was sent with.
+     *
+     * @param  'duplicate'|'spam'|'test'|'other'|null  $reason
+     */
+    public function retract(string $eventId, ?string $reason = null): void
+    {
+        $this->safely(function () use ($eventId, $reason): void {
+            if (! Uuid::valid($eventId)) {
+                throw new MiraError('retract: eventId must be the UUID of the event to withdraw');
+            }
+
+            if ($reason !== null && ! in_array($reason, self::RETRACT_REASONS, true)) {
+                throw new MiraError('retract: reason must be one of '.implode(', ', self::RETRACT_REASONS));
+            }
+
+            $properties = ['event_id' => strtolower($eventId)];
+
+            if ($reason !== null) {
+                $properties['reason'] = $reason;
+            }
+
+            $this->push(['type' => 'track', 'event' => '$retract', 'properties' => $properties], null, null, null, null, 'not_applicable', null);
         });
     }
 

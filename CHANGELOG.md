@@ -13,6 +13,9 @@
 - `ScriptTag::render()` takes `integrity` for a pinned release (with `crossorigin`), `consent:
   'shopify'`, and `onError`.
 - `context.app.namespace`.
+- `retract($eventId, $reason = null)` withdraws an event sent before, as `$retract`: a lead your
+  CRM deleted or marked as spam. `$reason` is one of `Mira::RETRACT_REASONS` (`duplicate`, `spam`,
+  `test`, `other`). Only a secret key may send it.
 
 ### Changed
 

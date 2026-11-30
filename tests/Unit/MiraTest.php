@@ -445,6 +445,28 @@ it('refuses a touchpoint without kind, channel or source, or person', function (
     ])->and(sent($this->transport))->toHaveCount(1);
 });
 
+it('withdraws an event with $retract: the id and an optional reason, as a server fact', function (): void {
+    $withdrawn = Mira::eventIdFor('lead:81');
+    $scope = $this->mira->with(userId: 'user_42', consent: Consent::analyticsOnly());
+
+    $this->mira->retract($withdrawn);
+    $scope->retract(strtoupper($withdrawn), 'spam');
+    $this->mira->retract('case-81');
+    $this->mira->retract($withdrawn, 'merged');
+    $this->mira->flush();
+
+    [$plain, $spam] = sent($this->transport);
+
+    expect(sent($this->transport))->toHaveCount(2)
+        ->and($plain)->toMatchArray(['type' => 'track', 'event' => '$retract', 'properties' => ['event_id' => $withdrawn], 'consent' => 'not_applicable'])
+        ->and($plain['event_id'])->not->toBe($withdrawn)
+        ->and($spam)->toMatchArray(['properties' => ['event_id' => $withdrawn, 'reason' => 'spam'], 'consent' => 'not_applicable'])
+        ->and(messages($this->errors))->toBe([
+            'retract: eventId must be the UUID of the event to withdraw',
+            'retract: reason must be one of duplicate, spam, test, other',
+        ]);
+});
+
 it('fills in a scope\'s defaults, and the call wins', function (): void {
     $request = $this->mira->with(userId: 'user_42', consent: Consent::analyticsOnly(), context: ['ip' => '203.0.113.7', 'locale' => 'de-DE']);
     $request->track('a');
